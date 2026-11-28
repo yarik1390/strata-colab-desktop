@@ -28,16 +28,35 @@ TUNE_MARKERS = (
 )
 SETUP_MARKERS = (
     "setup.sh\x00",
+    "setup.py\x00",
+    "/setup.py",
     "strata-drive-cache.py\x00restore",
     "npm\x00ci",
     "npm\x00run\x00build",
     "hf\x00download",
+    "huggingface-cli\x00download",
+    "huggingface_hub",
+    "hf_xet",
+    "hf-xet",
 )
 IGNORED_SUBSTRS = (
     "colab-workload.py",
     "strata-drive-cache.py\x00backup",
     "strata-drive-cache.py\x00watch-config",
 )
+
+
+def _matches_setup_cmd(cmd: str) -> bool:
+    if any(m in cmd for m in SETUP_MARKERS):
+        return True
+    args = [a for a in cmd.split("\x00") if a]
+    if any(a.rsplit("/", 1)[-1] in ("setup.py", "setup.sh") for a in args):
+        return True
+    if any("huggingface" in a.lower() for a in args) and any(
+        "download" in a.lower() for a in args
+    ):
+        return True
+    return False
 
 
 def _scan_procs() -> tuple[bool, bool]:
@@ -56,7 +75,7 @@ def _scan_procs() -> tuple[bool, bool]:
                 continue
             if any(m in cmd for m in TUNE_MARKERS):
                 tuning_active = True
-            if any(m in cmd for m in SETUP_MARKERS):
+            if _matches_setup_cmd(cmd):
                 setup_active = True
             if tuning_active and setup_active:
                 break

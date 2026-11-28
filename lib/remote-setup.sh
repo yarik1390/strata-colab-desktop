@@ -29,6 +29,7 @@ STRATA_VISION="${STRATA_VISION:-}"
 STRATA_DRAFTER="${STRATA_DRAFTER:-}"
 API_KEY="${API_KEY:-}"
 HF_TOKEN="${HF_TOKEN:-}"
+export PYTHONUNBUFFERED=1
 export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"
 export STRATA_UV="${STRATA_UV:-1}"
 if [[ "${MODEL_FAMILY,,}" == "nvfp4" ]]; then
@@ -263,7 +264,7 @@ if [[ -n "$MODEL_REPO" ]]; then
     else
         rm -f "$HF_TOKEN_FILE"
     fi
-    hf_env=(HF_XET_HIGH_PERFORMANCE="$HF_XET_HIGH_PERFORMANCE")
+    hf_env=(PYTHONUNBUFFERED=1 HF_XET_HIGH_PERFORMANCE="$HF_XET_HIGH_PERFORMANCE")
     [[ -f "$HF_TOKEN_FILE" ]] && hf_env+=(HF_TOKEN_PATH="$HF_TOKEN_FILE")
 
     if [[ ! -x "$HF_VENV/bin/hf" ]]; then
@@ -1226,6 +1227,7 @@ RUN_WRAPPER="/tmp/strata-tmux-runner.sh"
 #!/usr/bin/env bash
 set -euo pipefail
 export PATH=$(printf '%q' "$PY_SHIM_DIR"):/content/.strata-node/bin:\$HOME/.local/bin:\$PATH
+export PYTHONUNBUFFERED=1
 export HF_XET_HIGH_PERFORMANCE=$(printf '%q' "$HF_XET_HIGH_PERFORMANCE")
 export STRATA_UV=$(printf '%q' "$STRATA_UV")
 ${NVFP4_EXPORT}

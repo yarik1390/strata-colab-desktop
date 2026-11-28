@@ -730,6 +730,46 @@ class TestColabWorkload(unittest.TestCase):
         ):
             self.assertEqual(colab_workload._scan_procs(), (True, True))
 
+    def test_scan_procs_detects_setup_py_and_hf_downloads_without_false_positives(self) -> None:
+        self.assertIn("setup.py\x00", colab_workload.SETUP_MARKERS)
+        self.assertIn("/setup.py", colab_workload.SETUP_MARKERS)
+
+        active_cases = {
+            "201": b".venv/bin/python\x00setup.py\x00--model\x00NVFP4\x00--context\x00262144\x00",
+            "202": b"/content/Strata/.venv/bin/python\x00/content/Strata/setup.py\x00--model\x00NVFP4\x00",
+            "203": b"python3\x00setup.py",
+            "204": b"/content/.strata-colab/hf-venv/bin/python\x00/content/.strata-colab/hf-venv/bin/hf_xet\x00fetch\x00",
+            "205": b"python3\x00/usr/local/bin/huggingface-cli\x00download\x00org/repo\x00",
+            "206": b"python3\x00-m\x00huggingface_hub.commands.huggingface_cli\x00download\x00org/repo\x00",
+            "207": b"curl\x00-L\x00https://huggingface.co/org/repo/resolve/main/model.gguf?download=true\x00",
+        }
+        idle_cases = {
+            "208": b"python3\x00/tmp/colab-workload.py\x00setup.py\x00hf_xet\x00",
+            "209": b"llama-server\x00--model\x00/content/Strata-data/custom/huggingface__demo/model.gguf\x00",
+            "210": b"node\x00server/index.mjs\x00--dist\x00dist\x00",
+        }
+        all_cmds = {**active_cases, **idle_cases}
+
+        def fake_open(path, mode="r", *args, **kwargs):
+            for pid, data in all_cmds.items():
+                if path == f"/proc/{pid}/cmdline":
+                    return io.BytesIO(data)
+            raise OSError("missing")
+
+        for pid in active_cases:
+            with (
+                self.subTest(active_pid=pid),
+                mock.patch.object(colab_workload.os, "listdir", return_value=[pid]),
+                mock.patch("builtins.open", side_effect=fake_open),
+            ):
+                self.assertEqual(colab_workload._scan_procs(), (False, True))
+
+        with (
+            mock.patch.object(colab_workload.os, "listdir", return_value=list(idle_cases.keys())),
+            mock.patch("builtins.open", side_effect=fake_open),
+        ):
+            self.assertEqual(colab_workload._scan_procs(), (False, False))
+
     def test_tune_progress_and_gpu_telemetry(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             status_path = os.path.join(td, "tune-1.status.json")
@@ -1241,6 +1281,27 @@ class TestEmbeddedDriveCache(unittest.TestCase):
             self.assertTrue(any(s.startswith("ERROR:") and "Drive FUSE write error" in s for s in statuses_seen))
             self.assertEqual(statuses_seen[-1], "DONE")
             self.assertTrue(os.path.isfile(backed_up))
+
+    def test_remote_setup_runner_exports_pythonunbuffered(self) -> None:
+        text = REMOTE_SETUP_PATH.read_text(encoding="utf-8")
+        self.assertIn("export PYTHONUNBUFFERED=1", text)
+        self.assertIn("hf_env=(PYTHONUNBUFFERED=1 ", text)
+
+        match = re.search(
+            r'cat > "\$RUN_WRAPPER" <<EOF\r?\n(.*?)\r?\nEOF\r?\n',
+            text,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(match, "Could not locate $RUN_WRAPPER heredoc in lib/remote-setup.sh")
+        runner = match.group(1)
+        idx_unbuf = runner.find("export PYTHONUNBUFFERED=1")
+        idx_fetch = runner.find("${FETCH_CMD}")
+        idx_setup = runner.find("./setup.sh ")
+        self.assertNotEqual(idx_unbuf, -1, "export PYTHONUNBUFFERED=1 missing from $RUN_WRAPPER")
+        self.assertNotEqual(idx_fetch, -1, "${FETCH_CMD} missing from $RUN_WRAPPER")
+        self.assertNotEqual(idx_setup, -1, "./setup.sh missing from $RUN_WRAPPER")
+        self.assertLess(idx_unbuf, idx_fetch)
+        self.assertLess(idx_unbuf, idx_setup)
 
 
 if __name__ == "__main__":

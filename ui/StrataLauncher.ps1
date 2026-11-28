@@ -81,6 +81,7 @@ public sealed class StrataProcessSlot {
     private readonly object _lock = new object();
     private Process _proc;
     private volatile bool _running;
+    private bool _stdinClosed = true;
     private volatile int _lastExitCode;
     private long _generation = 0;
     private static readonly Regex AnsiRe = new Regex(@"\x1B\[[0-9;?]*[ -/]*[@-~]", RegexOptions.Compiled);
@@ -90,6 +91,7 @@ public sealed class StrataProcessSlot {
     }
 
     public bool IsRunning { get { return _running; } }
+    public bool IsStdinClosed { get { lock (_lock) { return _stdinClosed; } } }
     public int LastExitCode { get { return _lastExitCode; } }
     public long Generation { get { return Interlocked.Read(ref _generation); } }
 
@@ -140,6 +142,7 @@ public sealed class StrataProcessSlot {
                         _lastExitCode = code;
                         _running = false;
                         _proc = null;
+                        _stdinClosed = true;
                         _queue.Enqueue("EXIT:" + code);
                     }
                 }
@@ -147,11 +150,13 @@ public sealed class StrataProcessSlot {
 
             _proc = p;
             _running = true;
+            _stdinClosed = false;
             try {
                 p.Start();
             } catch (Exception ex) {
                 _running = false;
                 _proc = null;
+                _stdinClosed = true;
                 Interlocked.Increment(ref _generation);
                 try { p.Dispose(); } catch { }
                 EnqueueLine("Failed to start " + fileName + ": " + ex.Message, true);
@@ -160,6 +165,7 @@ public sealed class StrataProcessSlot {
 
             if (!keepStdinOpen) {
                 try { p.StandardInput.Close(); } catch { }
+                _stdinClosed = true;
             }
             p.BeginOutputReadLine();
             p.BeginErrorReadLine();
@@ -169,7 +175,7 @@ public sealed class StrataProcessSlot {
 
     public bool SendLine(string text) {
         lock (_lock) {
-            if (_proc == null || !_running) return false;
+            if (_proc == null || !_running || _stdinClosed) return false;
             try {
                 _proc.StandardInput.WriteLine(text ?? "");
                 _proc.StandardInput.Flush();
@@ -177,6 +183,14 @@ public sealed class StrataProcessSlot {
             } catch {
                 return false;
             }
+        }
+    }
+
+    public void CloseStdin() {
+        lock (_lock) {
+            if (_proc == null || _stdinClosed) return;
+            _stdinClosed = true;
+            try { _proc.StandardInput.Close(); } catch { }
         }
     }
 
@@ -197,14 +211,19 @@ public sealed class StrataProcessSlot {
 
     public void StopTree() {
         Process p;
+        bool needCloseStdin;
         lock (_lock) {
             p = _proc;
+            needCloseStdin = !_stdinClosed;
+            _stdinClosed = true;
             Interlocked.Increment(ref _generation);
             _running = false;
             _proc = null;
         }
         if (p == null) return;
-        try { p.StandardInput.Close(); } catch { }
+        if (needCloseStdin) {
+            try { p.StandardInput.Close(); } catch { }
+        }
         try {
             if (!p.HasExited) {
                 var ki = new ProcessStartInfo {
@@ -1051,6 +1070,11 @@ function Set-Badge {
     param([string]$Text, [string]$ColorHex)
     $StateBadgeText.Text = $Text
     $StateBadgeText.Foreground = Get-Brush $ColorHex
+    if ($null -ne $script:NotifyIcon) {
+        $tip = "Strata Colab Desktop - $Text"
+        if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
+        try { $script:NotifyIcon.Text = $tip } catch { }
+    }
 }
 
 # Console state (batched + 4,000-line cap + live filter + pause auto-scroll)
@@ -1443,7 +1467,7 @@ function Apply-StatusOutput {
         if ($null -eq $script:SessionStartedAt) {
             $script:SessionStartedAt = Get-Date
         }
-    } elseif ($st.runtime_known) {
+    } elseif ($st.runtime_known -and $script:ActiveMode -ne 'starting') {
         $script:SessionStartedAt = $null
     }
     Update-SessionBurnDisplay
@@ -1492,6 +1516,14 @@ function Apply-StatusOutput {
         } else {
             Set-Badge 'Idle' '#38BDF8'
         }
+    } elseif ($StateBadgeText.Text -eq 'Refreshing...') {
+        if ($script:ActiveMode -eq 'tunnel') {
+            Set-Badge 'Tunnel Active' '#22C55E'
+        } elseif ($script:ActiveMode -eq 'starting') {
+            Set-Badge 'Starting Strata...' '#38BDF8'
+        } elseif ($script:ActiveMode -eq 'stopping') {
+            Set-Badge 'Stopping VM...' '#F59E0B'
+        }
     }
 
     if ($null -ne $script:NotifyIcon) {
@@ -1520,11 +1552,16 @@ function Start-SessionTask {
     $script:PendingAuthUrl = ''
     $AuthBanner.Visibility = 'Collapsed'
     Set-Badge $Label '#38BDF8'
+    $CardEngineValue.Text = 'STARTING'
+    $CardEngineValue.Foreground = Get-Brush '#38BDF8'
+    $CardEngineSub.Text = $Label
+    $CardEngineMeta.Text = 'Auto-refresh paused during startup'
     Append-Log "=== $Label ($ScriptName) ==="
 
+    $keepStdinOpen = ($ScriptName -eq 'up.sh' -and $sel.USE_DRIVE -eq '1')
     $bashCmd = Build-SessionEnvCommand -ScriptName $ScriptName -Selection $sel
     $wslArgs = Build-WslArgs -BashCommand $bashCmd -RepoRoot $RepoRoot -Distro ([string]$env:STRATA_WSL_DISTRO)
-    if ($script:SessionSlot.Start('wsl.exe', $wslArgs, $RepoRoot, $true)) {
+    if ($script:SessionSlot.Start('wsl.exe', $wslArgs, $RepoRoot, $keepStdinOpen)) {
         Update-ButtonStates
         return $true
     } else {
@@ -2206,6 +2243,7 @@ $script:PollTimer.Add_Tick({
                     Show-TrayBalloon -Title $evt.NotifyTitle -Body $evt.NotifyBody -Icon $evt.NotifyIcon
                 }
                 'DriveAuthDone' {
+                    $script:SessionSlot.CloseStdin()
                     $AuthBanner.Visibility = 'Collapsed'
                     $script:PendingAuthUrl = ''
                 }
@@ -2213,7 +2251,9 @@ $script:PollTimer.Add_Tick({
                     $wasTunnel = ($script:ActiveMode -eq 'tunnel')
                     $script:ActiveMode = 'tunnel'
                     $script:TunnelConnected = $true
+                    $script:SessionSlot.CloseStdin()
                     if ($null -eq $script:SessionStartedAt) { $script:SessionStartedAt = Get-Date }
+                    Update-SessionBurnDisplay
                     $AuthBanner.Visibility = 'Collapsed'
                     $script:PendingAuthUrl = ''
                     Set-Badge $evt.BadgeText $evt.BadgeColor
@@ -2224,9 +2264,25 @@ $script:PollTimer.Add_Tick({
                     }
                 }
                 'Probing' {
+                    $CardEngineSub.Text = $evt.BadgeText
                     Set-Badge $evt.BadgeText $evt.BadgeColor
                 }
                 'Starting' {
+                    $script:SessionSlot.CloseStdin()
+                    $AuthBanner.Visibility = 'Collapsed'
+                    $script:PendingAuthUrl = ''
+                    if ($null -eq $script:SessionStartedAt) {
+                        $script:SessionStartedAt = Get-Date
+                    }
+                    Update-SessionBurnDisplay
+                    $CardEngineValue.Text = 'STARTING'
+                    $CardEngineValue.Foreground = Get-Brush '#38BDF8'
+                    if ($text -notmatch '^\[STRATA_STATE:' -and -not [string]::IsNullOrWhiteSpace($text)) {
+                        $CardEngineSub.Text = $text.Trim()
+                    } elseif ($CardEngineSub.Text -in @('Idle', 'Start session to launch', 'Starting Session', 'Restarting Strata')) {
+                        $CardEngineSub.Text = 'Downloading / starting Strata...'
+                    }
+                    $CardEngineMeta.Text = 'Auto-refresh paused during startup'
                     Set-Badge $evt.BadgeText $evt.BadgeColor
                 }
                 'Error' {
@@ -2287,7 +2343,7 @@ $script:TelemetryTimer = New-Object System.Windows.Threading.DispatcherTimer
 $script:TelemetryTimer.Interval = [TimeSpan]::FromSeconds(20)
 $script:TelemetryTimer.Add_Tick({
     Update-SessionBurnDisplay
-    if ($script:ActiveMode -ne 'stopping' -and -not $script:StatusSlot.IsRunning) {
+    if ($script:ActiveMode -notin @('starting', 'stopping') -and -not $script:StatusSlot.IsRunning) {
         Trigger-StatusRefresh
     }
 })

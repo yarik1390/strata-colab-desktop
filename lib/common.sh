@@ -103,7 +103,7 @@ colab_python() {
 adopt_existing_session() {
     local py
     if py="$(colab_python 2>/dev/null)"; then
-        "$py" "$ROOT/lib/colab-helper.py" adopt "$COLAB_SESSION" >/dev/null 2>&1 || true
+        "$py" "$ROOT/lib/colab-helper.py" adopt "$COLAB_SESSION" </dev/null >/dev/null 2>&1 || true
     fi
 }
 
@@ -115,7 +115,7 @@ session_exists() {
 }
 
 # Control the shared OpenSSH ControlMaster connection
-ctl() { ssh "${SSH_OPTS[@]}" -O "$1" "${@:2}" "$SSH_HOST"; }
+ctl() { ssh "${SSH_OPTS[@]}" -O "$1" "${@:2}" "$SSH_HOST" </dev/null; }
 
 # Establish the shared SSH ControlMaster connection if not already running.
 # Redirect stdin from /dev/null and close FD 9 so ssh -f never inherits the flock.
@@ -151,7 +151,7 @@ remote_env() {
 }
 
 remote_healthy() {
-    rssh "curl -sf -m 5 http://127.0.0.1:$REMOTE_PORT/health >/dev/null 2>&1 || curl -sf -m 5 http://127.0.0.1:$REMOTE_PORT/api/health >/dev/null 2>&1" 2>/dev/null
+    rssh "curl -sf -m 5 http://127.0.0.1:$REMOTE_PORT/health >/dev/null 2>&1 || curl -sf -m 5 http://127.0.0.1:$REMOTE_PORT/api/health >/dev/null 2>&1" </dev/null 2>/dev/null
 }
 
 EXIT_MARK='[strata-colab-cli] setup.sh exited'
@@ -164,7 +164,7 @@ VM_GPU_NAME=""
 # Query live VRAM, system RAM, and GPU name on the active Colab VM
 probe_vm_memory_gb() {
     local out vram_mib ram_mib gname
-    out="$(rssh "nvidia-smi --query-gpu=memory.total,name --format=csv,noheader,nounits 2>/dev/null | head -n1; free -m | awk '/^Mem:/ {print \$2}'" 2>/dev/null || true)"
+    out="$(rssh "nvidia-smi --query-gpu=memory.total,name --format=csv,noheader,nounits 2>/dev/null | head -n1; free -m | awk '/^Mem:/ {print \$2}'" </dev/null 2>/dev/null || true)"
     local line1 line2
     line1="$(sed -n '1p' <<<"$out")"
     line2="$(sed -n '2p' <<<"$out")"
@@ -294,7 +294,7 @@ if mid:
         print(f"{m}\t{f}")
         raise SystemExit(0)
 
-# 3. Fallback: scan /proc for strata.py / setup.sh CLI flags
+# 3. Fallback: scan /proc for strata.py / setup.sh / setup.py CLI flags
 for pid in os.listdir("/proc"):
     if not pid.isdigit():
         continue
@@ -302,7 +302,7 @@ for pid in os.listdir("/proc"):
         args = open(f"/proc/{pid}/cmdline", "rb").read().decode("utf-8", errors="ignore").split("\x00")
     except OSError:
         continue
-    if not any("strata.py" in a or "setup.sh" in a for a in args):
+    if not any("strata.py" in a or "setup.sh" in a or "setup.py" in a for a in args):
         continue
     model = ""
     family = ""
@@ -336,21 +336,27 @@ remote_start() {
                 HF_XET_HIGH_PERFORMANCE STRATA_UV STRATA_KV_CACHE STRATA_VISION STRATA_DRAFTER) bash -s"
 }
 
-# Poll the remote VM state in a single SSH call: HEALTHY / PORT_IN_USE / EXITED / NOT_RUNNING / last log line
+# Poll the remote VM state in a single SSH call: HEALTHY / PORT_IN_USE / EXITED / NOT_RUNNING / PROGRESS:<ssd_gb>:<last_line>
 remote_poll() {
-    local q_log
+    local q_log q_data
     q_log="$(printf '%q' "$REMOTE_LOG")"
+    q_data="$(printf '%q' "${DATA_DIR:-/content/Strata-data}")"
     rssh "if curl -sf -m 5 http://127.0.0.1:$REMOTE_PORT/health >/dev/null 2>&1 || curl -sf -m 5 http://127.0.0.1:$REMOTE_PORT/api/health >/dev/null 2>&1; then echo HEALTHY;
           elif tail -n 40 $q_log 2>/dev/null | grep -qiE '$PORT_ERR_RE'; then echo PORT_IN_USE;
           elif tail -n 5 $q_log 2>/dev/null | grep -qF '$EXIT_MARK'; then echo EXITED;
           elif ! tmux has-session -t strata 2>/dev/null; then echo NOT_RUNNING;
-          else tail -c 400 $q_log 2>/dev/null | tr '\r' '\n' | grep -v '^[[:space:]]*\$' | tail -n 1; fi" \
-        2>/dev/null || { stop_master; echo SSH_FAILED; }
+          else
+            line=\$(tail -c 400 $q_log 2>/dev/null | tr '\r' '\n' | grep -v '^[[:space:]]*\$' | tail -n 1);
+            ssd_gb=\$(du -sk $q_data 2>/dev/null | LC_ALL=C awk '{printf \"%.2f\", (\$1 * 1024) / 1000000000}');
+            printf 'PROGRESS:%s:%s\n' \"\${ssd_gb:-0.00}\" \"\$line\";
+          fi" \
+        </dev/null 2>/dev/null || { stop_master; echo SSH_FAILED; }
 }
 
 # Wait for Strata to finish downloading/starting on the Colab VM, automatically retrying on recoverable errors
 wait_healthy() {
     local deadline=$((SECONDS + HEALTH_TIMEOUT_MIN * 60)) status why retries=0 py
+    local prev_line="" ssd_gb="" log_line="" rest=""
     py="$(colab_python || true)"
     while true; do
         status="$(remote_poll)"
@@ -358,7 +364,7 @@ wait_healthy() {
             HEALTHY) return 0 ;;
             SSH_FAILED)
                 if ! session_exists; then
-                    if [[ -n "$py" ]] && "$py" "$ROOT/lib/colab-helper.py" adopt "$COLAB_SESSION" >/dev/null 2>&1; then
+                    if [[ -n "$py" ]] && "$py" "$ROOT/lib/colab-helper.py" adopt "$COLAB_SESSION" </dev/null >/dev/null 2>&1; then
                         warn "$(msg ssh_no_response)"
                     else
                         die "$(msg runtime_stopped "$COLAB_SESSION")"
@@ -378,9 +384,30 @@ wait_healthy() {
                 retries=$((retries + 1))
                 warn "$(msg retry_setup "$why" "$retries" "$SETUP_RETRIES")"
                 remote_start 1
+                prev_line=""
                 deadline=$((SECONDS + HEALTH_TIMEOUT_MIN * 60))
                 ;;
-            *) if [[ -n "${status//[[:space:]]/}" ]]; then printf '    %s\n' "${status:0:160}"; fi ;;
+            PROGRESS:*:*)
+                rest="${status#PROGRESS:}"
+                ssd_gb="${rest%%:*}"
+                log_line="${rest#*:}"
+                if [[ -n "${log_line//[[:space:]]/}" ]]; then
+                    if [[ "$log_line" == "$prev_line" ]]; then
+                        printf '    %s [still active | SSD: %s GB]\n' "${log_line:0:120}" "${ssd_gb:-0.00}"
+                    else
+                        prev_line="$log_line"
+                        printf '    %s\n' "${log_line:0:160}"
+                    fi
+                elif [[ -n "$ssd_gb" && "$ssd_gb" != "0.00" ]]; then
+                    printf '    [setup active | SSD: %s GB]\n' "$ssd_gb"
+                fi
+                ;;
+            *)
+                if [[ -n "${status//[[:space:]]/}" ]]; then
+                    prev_line="$status"
+                    printf '    %s\n' "${status:0:160}"
+                fi
+                ;;
         esac
         (( SECONDS < deadline )) || die "$(msg start_timeout "$HEALTH_TIMEOUT_MIN")"
         maybe_run_workload_monitor || true
@@ -398,7 +425,7 @@ local_port_in_use() { ss -ltnH "sport = :$LOCAL_PORT" 2>/dev/null | grep -q .; }
 wait_ssh() {
     local i err
     for i in 1 2 3 4 5 6; do
-        err="$(rssh true 2>&1 >/dev/null)" && return 0
+        err="$(rssh true </dev/null 2>&1 >/dev/null)" && return 0
         if grep -q "429" <<<"$err"; then
             warn "$(msg ssh_busy_429 "$i")"
         else
@@ -458,10 +485,16 @@ markers = (
     "strata.py\x00calibrate",
     "native-tune/tune-",
     "setup.sh\x00",
+    "setup.py\x00",
+    "/setup.py",
     "strata-drive-cache.py\x00restore",
     "npm\x00ci",
     "npm\x00run\x00build",
     "hf\x00download",
+    "huggingface-cli\x00download",
+    "huggingface_hub",
+    "hf_xet",
+    "hf-xet",
 )
 ignored = (
     "colab-workload.py",
@@ -478,6 +511,11 @@ for pid in os.listdir("/proc"):
     if not cmd or any(x in cmd for x in ignored):
         continue
     if any(m in cmd for m in markers):
+        sys.exit(0)
+    args = [a for a in cmd.split("\x00") if a]
+    if any(a.rsplit("/", 1)[-1] in ("setup.py", "setup.sh") for a in args):
+        sys.exit(0)
+    if any("huggingface" in a.lower() for a in args) and any("download" in a.lower() for a in args):
         sys.exit(0)
 try:
     with open("/tmp/strata-drive-sync.status", "r", encoding="utf-8") as f:
@@ -538,7 +576,7 @@ FWD_SPEC="127.0.0.1:$LOCAL_PORT:127.0.0.1:$REMOTE_PORT"
 KEEPALIVE_PID=""
 
 open_link() {
-    rssh true || return 1
+    rssh true </dev/null || return 1
     if [[ -z "$KEEPALIVE_PID" ]] || ! kill -0 "$KEEPALIVE_PID" 2>/dev/null; then
         # shellcheck disable=SC2016
         ssh "${SSH_OPTS[@]}" "$SSH_HOST" 'while kill -0 $PPID 2>/dev/null; do sleep 30; done' \
@@ -634,7 +672,7 @@ watch_strata() {
 
     while true; do
         if (( drive_done == 0 )); then
-            dstat="$(rssh "cat /tmp/strata-drive-sync.status 2>/dev/null" 2>/dev/null || true)"
+            dstat="$(rssh "cat /tmp/strata-drive-sync.status 2>/dev/null" </dev/null 2>/dev/null || true)"
             case "$dstat" in
                 SYNCING:*)
                     log "$(msg drive_syncing_progress "${dstat#SYNCING:}")"

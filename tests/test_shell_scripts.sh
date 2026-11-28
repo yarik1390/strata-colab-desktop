@@ -74,6 +74,7 @@ make_sandbox() {
        "$ORIG_REPO/status.sh" "$ORIG_REPO/down.sh" "$ORIG_REPO/ssh.sh" \
        "$ORIG_REPO/up.sh" "$ORIG_REPO/tune.sh" "$dir/repo/"
     cp "$ORIG_REPO/lib/common.sh" "$ORIG_REPO/lib/messages.sh" \
+       "$ORIG_REPO/lib/remote-setup.sh" \
        "$ORIG_REPO/lib/colab-helper.py" "$ORIG_REPO/lib/colab-workload.py" \
        "$dir/repo/lib/"
 
@@ -362,6 +363,266 @@ EOF
         echo "EXEC_COUNT=$count"
     ' _ "$sb")"
     assert_eq "$out" "EXEC_COUNT=1" "workload-monitor.lock mutual exclusion"
+}
+
+test_common_remote_workload_active_setup_py_and_stdin() {
+    local sb
+    sb="$(make_sandbox wl-setup-py)"
+
+    # Mock ssh runs the remote python3 - script against simulated /proc cmdlines (zero host inspection).
+    cat > "$sb/bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+for a in "$@"; do
+    [[ "$a" == "-O" ]] && exit 0
+done
+cmd="${@: -1}"
+if [[ "$cmd" == "python3 -" ]]; then
+    script_src="$(cat)"
+    SCRIPT_SRC="$script_src" python3 -B - <<'PY'
+import io, os, subprocess, sys
+from unittest import mock
+
+fake_cmd = os.environ.get("MOCK_PROC_CMDLINE", "").encode("utf-8").decode("unicode_escape").encode("utf-8")
+
+def fake_open(path, mode="r", *args, **kwargs):
+    if path == "/proc/4242/cmdline":
+        return io.BytesIO(fake_cmd)
+    raise OSError("missing")
+
+with (
+    mock.patch.object(os, "listdir", return_value=["4242"]),
+    mock.patch("builtins.open", side_effect=fake_open),
+    mock.patch.object(subprocess, "check_output", side_effect=OSError("no gpu")),
+):
+    exec(compile(os.environ["SCRIPT_SRC"], "<remote_workload_active>", "exec"), {"__name__": "__main__"})
+PY
+    exit $?
+fi
+exit 0
+EOF
+    chmod +x "$sb/bin/ssh"
+
+    local out
+    out="$(clean_env_bash "$sb" bash -c '
+        source "$1/repo/lib/common.sh"
+
+        # Active cases must return 0
+        for cmdline in \
+            ".venv/bin/python\x00setup.py\x00--model\x00NVFP4\x00" \
+            "python3\x00/content/Strata/setup.py" \
+            "python3\x00/usr/local/bin/hf_xet\x00fetch\x00" \
+            "python3\x00/usr/local/bin/huggingface-cli\x00download\x00org/repo\x00"; do
+            MOCK_PROC_CMDLINE="$cmdline" remote_workload_active || {
+                echo "Expected active for: $cmdline" >&2
+                exit 1
+            }
+        done
+
+        # Ignored / idle cases must return non-zero
+        for cmdline in \
+            "python3\x00/tmp/colab-workload.py\x00setup.py\x00" \
+            "llama-server\x00--model\x00/content/Strata-data/custom/huggingface__demo/model.gguf\x00"; do
+            if MOCK_PROC_CMDLINE="$cmdline" remote_workload_active; then
+                echo "Expected idle for: $cmdline" >&2
+                exit 1
+            fi
+        done
+
+        # Caller stdin must not be consumed by remote_workload_active
+        rem="$(printf "KEEP_WORKLOAD_STDIN\n" | {
+            MOCK_PROC_CMDLINE=".venv/bin/python\x00setup.py\x00--model\x00NVFP4\x00" remote_workload_active || exit 1
+            cat
+        })"
+        [[ "$rem" == "KEEP_WORKLOAD_STDIN" ]] || {
+            echo "Caller stdin was consumed: [$rem]" >&2
+            exit 1
+        }
+        echo "WORKLOAD_SETUP_PY_OK"
+    ' _ "$sb")"
+    assert_eq "$out" "WORKLOAD_SETUP_PY_OK" "remote_workload_active setup.py detection and stdin preservation"
+}
+
+test_common_nonpiped_rssh_dev_null_preserves_caller_stdin() {
+    local sb
+    sb="$(make_sandbox rssh-stdin)"
+
+    # Aggressive mock ssh that ALWAYS reads all of stdin so any leaked caller pipe gets consumed!
+    cat > "$sb/bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+stdin_data="$(cat)"
+for a in "$@"; do
+    if [[ "$a" == "-O" ]]; then
+        if [[ -n "$stdin_data" ]]; then
+            echo "CTL_ATE_STDIN:$stdin_data" >> "${MOCK_LOG_DIR:?}/stdin_leak.log"
+        fi
+        exit 0
+    fi
+done
+cmd="${@: -1}"
+if [[ "$cmd" == *"bash -s"* || "$cmd" == *"python3 -"* ]]; then
+    printf '%s' "$stdin_data" > "${MOCK_LOG_DIR:?}/piped_stdin.txt"
+    if [[ "$cmd" == *"STRATA_REMOTE_PORT="* ]]; then
+        printf 'NVFP4\tnvfp4\n'
+    fi
+    exit 0
+fi
+if [[ -n "$stdin_data" ]]; then
+    echo "NONPIPED_ATE_STDIN:$stdin_data" >> "${MOCK_LOG_DIR:?}/stdin_leak.log"
+fi
+if [[ "$cmd" == *"nvidia-smi"* ]]; then
+    printf '98304, NVIDIA RTX PRO 6000 Blackwell\n180224\n'
+    exit 0
+fi
+if [[ "$cmd" == *"/health"* && "$cmd" == *"HEALTHY"* ]]; then
+    printf 'PROGRESS:12.34:Downloading model...\n'
+    exit 0
+fi
+exit 0
+EOF
+    chmod +x "$sb/bin/ssh"
+
+    local out
+    out="$(clean_env_bash "$sb" bash -c '
+        source "$1/repo/lib/common.sh"
+
+        rem="$(printf "CALLER_STDIN_INTACT\n" | {
+            wait_ssh
+            remote_healthy
+            poll_out="$(remote_poll)"
+            [[ "$poll_out" == "PROGRESS:12.34:Downloading model..." ]] || { echo "bad poll: $poll_out" >&2; exit 1; }
+            probe_vm_memory_gb
+            [[ "$VM_VRAM_GB" == "96" && "$VM_RAM_GB" == "176" ]] || { echo "bad probe: $VM_VRAM_GB/$VM_RAM_GB" >&2; exit 1; }
+            open_link
+            close_link
+            cat
+        })"
+        [[ "$rem" == "CALLER_STDIN_INTACT" ]] || {
+            echo "Non-piped rssh consumed caller stdin; remaining=[$rem]" >&2
+            exit 1
+        }
+
+        # Verify piped callers still deliver their explicit stdin payload cleanly
+        MODEL="AUTO"
+        MODEL_FAMILY=""
+        detect_active_remote_model
+        [[ "$MODEL" == "NVFP4" && "$MODEL_FAMILY" == "nvfp4" ]] || {
+            echo "detect_active_remote_model failed: MODEL=$MODEL FAMILY=$MODEL_FAMILY" >&2
+            exit 1
+        }
+        grep -q "KNOWN_FAMILIES" "$MOCK_LOG_DIR/piped_stdin.txt" || {
+            echo "detect_active_remote_model did not receive python heredoc on stdin" >&2
+            exit 1
+        }
+
+        : > "$MOCK_LOG_DIR/piped_stdin.txt"
+        API_KEY="test-key-123" HF_TOKEN="" remote_start 0
+        grep -q "PYTHONUNBUFFERED=1" "$MOCK_LOG_DIR/piped_stdin.txt" || {
+            echo "remote_start did not pipe remote-setup.sh on stdin" >&2
+            exit 1
+        }
+
+        echo "RSSH_STDIN_OK"
+    ' _ "$sb")"
+    assert_eq "$out" "RSSH_STDIN_OK" "non-piped rssh redirects </dev/null and piped callers keep stdin"
+    if [[ -s "$sb/logs/stdin_leak.log" ]]; then
+        fail_msg "Detected stdin leak into non-piped ssh/ctl: $(cat "$sb/logs/stdin_leak.log")"
+    fi
+}
+
+test_common_remote_poll_and_wait_healthy_ssd_progress() {
+    local sb
+    sb="$(make_sandbox poll-ssd)"
+    local fake_log="$sb/logs/strata-setup.log"
+    local fake_data="$sb/data"
+    mkdir -p "$fake_data"
+
+    # Mock ssh executes remote command locally so real remote_poll shell snippet is verified end-to-end.
+    cat > "$sb/bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+for a in "$@"; do
+    [[ "$a" == "-O" ]] && exit 0
+done
+if [[ "${MOCK_SSH_FAIL:-0}" == 1 ]]; then
+    exit 255
+fi
+cmd="${@: -1}"
+bash -c "$cmd"
+EOF
+    cat > "$sb/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+[[ "${MOCK_HEALTHY:-0}" == 1 ]] && exit 0 || exit 22
+EOF
+    cat > "$sb/bin/tmux" <<'EOF'
+#!/usr/bin/env bash
+[[ "${MOCK_TMUX_UP:-0}" == 1 ]] && exit 0 || exit 1
+EOF
+    chmod +x "$sb/bin/ssh" "$sb/bin/curl" "$sb/bin/tmux"
+
+    local out
+    out="$(clean_env_bash "$sb" bash -c '
+        source "$1/repo/lib/common.sh"
+        REMOTE_LOG="$2"
+        DATA_DIR="$3"
+
+        # 1. Exact control tokens remain unchanged
+        : > "$REMOTE_LOG"
+        assert_tok() {
+            local got="$1" exp="$2"
+            [[ "$got" == "$exp" ]] || { echo "Expected $exp, got $got" >&2; exit 1; }
+        }
+        assert_tok "$(MOCK_HEALTHY=1 remote_poll)" "HEALTHY"
+        assert_tok "$(MOCK_SSH_FAIL=1 remote_poll)" "SSH_FAILED"
+        assert_tok "$(MOCK_TMUX_UP=0 remote_poll)" "NOT_RUNNING"
+
+        printf "Error: listen EADDRINUSE: address already in use\n" > "$REMOTE_LOG"
+        assert_tok "$(MOCK_TMUX_UP=1 remote_poll)" "PORT_IN_USE"
+
+        printf "[strata-colab-cli] setup.sh exited (code=1)\n" > "$REMOTE_LOG"
+        assert_tok "$(MOCK_TMUX_UP=1 remote_poll)" "EXITED"
+
+        # 2. Active download emits PROGRESS:<ssd_gb>:<last_line> and tracks live SSD growth
+        printf "Downloading Qwen3.8-NVFP4 (6%%)...\n" > "$REMOTE_LOG"
+        dd if=/dev/zero of="$DATA_DIR/part1.bin" bs=1M count=20 status=none
+        p1="$(MOCK_TMUX_UP=1 remote_poll)"
+        [[ "$p1" == PROGRESS:*:"Downloading Qwen3.8-NVFP4 (6%)..." ]] || {
+            echo "Unexpected PROGRESS format (p1): $p1" >&2; exit 1
+        }
+        gb1="${p1#PROGRESS:}"; gb1="${gb1%%:*}"
+
+        dd if=/dev/zero of="$DATA_DIR/part2.bin" bs=1M count=25 status=none
+        p2="$(MOCK_TMUX_UP=1 remote_poll)"
+        gb2="${p2#PROGRESS:}"; gb2="${gb2%%:*}"
+        awk -v a="$gb1" -v b="$gb2" "BEGIN { exit !(a > 0 && b > a) }" || {
+            echo "Expected SSD GB growth: gb1=$gb1 gb2=$gb2" >&2; exit 1
+        }
+
+        # 3. wait_healthy enriches repeated log lines with live SSD GB and keeps new lines clean
+        POLL_SEC=0
+        ACTIVE_WORKLOAD_MONITOR=0
+        poll_idx=0
+        poll_file="$1/logs/poll_idx"
+        echo 0 > "$poll_file"
+        remote_poll() {
+            local n
+            n="$(cat "$poll_file")"
+            echo $((n + 1)) > "$poll_file"
+            case "$n" in
+                0) echo "PROGRESS:12.50:Downloading Qwen3.8-NVFP4 (6%)..." ;;
+                1) echo "PROGRESS:28.75:Downloading Qwen3.8-NVFP4 (6%)..." ;;
+                2) echo "PROGRESS:45.10:Downloading Qwen3.8-NVFP4 (45%)..." ;;
+                *) echo "HEALTHY" ;;
+            esac
+        }
+        wh_out="$(wait_healthy)"
+        line1="$(sed -n "1p" <<<"$wh_out")"
+        line2="$(sed -n "2p" <<<"$wh_out")"
+        line3="$(sed -n "3p" <<<"$wh_out")"
+        [[ "$line1" == "    Downloading Qwen3.8-NVFP4 (6%)..." ]] || { echo "Bad line1: [$line1]" >&2; exit 1; }
+        [[ "$line2" == "    Downloading Qwen3.8-NVFP4 (6%)... [still active | SSD: 28.75 GB]" ]] || { echo "Bad line2: [$line2]" >&2; exit 1; }
+        [[ "$line3" == "    Downloading Qwen3.8-NVFP4 (45%)..." ]] || { echo "Bad line3: [$line3]" >&2; exit 1; }
+        echo "POLL_AND_WAIT_HEALTHY_OK"
+    ' _ "$sb" "$fake_log" "$fake_data")"
+    assert_eq "$out" "POLL_AND_WAIT_HEALTHY_OK" "remote_poll tokens, SSD GB progress, and wait_healthy enrichment"
 }
 
 # ==============================================================================
@@ -707,6 +968,9 @@ run_test "common.sh: recommended_model_slot & resolve_auto_model across GPUs" te
 run_test "common.sh: ensure_master FD-9 non-inheritance" test_common_ensure_master_fd9_non_inheritance
 run_test "common.sh: remote_healthy/local_healthy & emit_ui_state gating" test_common_health_checks_and_ui_state_gating
 run_test "common.sh: workload-monitor.lock mutual exclusion" test_common_workload_monitor_lock_exclusion
+run_test "common.sh: remote_workload_active matches setup.py/hf downloads and preserves stdin" test_common_remote_workload_active_setup_py_and_stdin
+run_test "common.sh: non-piped rssh redirects </dev/null without consuming caller stdin" test_common_nonpiped_rssh_dev_null_preserves_caller_stdin
+run_test "common.sh: remote_poll tokens and wait_healthy live SSD GB progress" test_common_remote_poll_and_wait_healthy_ssd_progress
 run_test "status.sh --json: exact 15 keys/types and call budget" test_status_json_schema_and_call_budget
 run_test "down.sh: stale SYNCING exits immediately and invokes colab stop" test_down_stale_syncing_exits_immediately_and_stops
 run_test "ssh.sh: forwards -t, -L, -o, -p, -- cleanly" test_ssh_flag_forwarding

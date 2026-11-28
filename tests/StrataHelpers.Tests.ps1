@@ -677,7 +677,115 @@ Invoke-TestCase -Name 'Merge-ClaudeSettingsJson preserves existing user keys and
 }
 
 # ------------------------------------------------------------------------------
-# 12. WPF Launcher -SmokeTest
+# 12. StrataProcessSlot CloseStdin() & Launcher Startup Contention Invariants
+# ------------------------------------------------------------------------------
+Invoke-TestCase -Name 'StrataProcessSlot CloseStdin() is thread-safe, idempotent, and delivers EOF to child' -Body {
+    $launcherSrc = [System.IO.File]::ReadAllText($LauncherPath)
+    $m = [System.Text.RegularExpressions.Regex]::Match(
+        $launcherSrc,
+        "(?s)\`$csharpRunner\s*=\s*@'\r?\n(.*?)\r?\n'@"
+    )
+    Assert-True $m.Success 'Could not extract StrataProcessSlot C# definition from StrataLauncher.ps1'
+
+    if (-not ('StrataProcessSlot' -as [type])) {
+        Add-Type -TypeDefinition $m.Groups[1].Value -Language CSharp
+    }
+
+    $slot = New-Object StrataProcessSlot 'unit-test'
+    try {
+        # Safe no-op when idle
+        Assert-True $slot.IsStdinClosed 'Idle slot starts with stdin closed'
+        $slot.CloseStdin()
+        Assert-False ($slot.SendLine('ignored')) 'SendLine must return false when idle'
+
+        # Start child that reads stdin until EOF (cmd.exe /c findstr "^") with keepStdinOpen = true
+        $started = $slot.Start('cmd.exe', '/c findstr "^"', $RepoRoot, $true)
+        Assert-True $started 'Failed to start test child process'
+        Assert-False $slot.IsStdinClosed 'keepStdinOpen=$true must leave stdin open'
+
+        Assert-True ($slot.SendLine('drive-auth-continue')) 'SendLine should succeed while stdin is open'
+        Start-Sleep -Milliseconds 150
+        Assert-True $slot.IsRunning 'Child should stay open waiting on stdin before CloseStdin()'
+
+        # CloseStdin delivers EOF and blocks subsequent SendLine calls
+        $slot.CloseStdin()
+        Assert-True $slot.IsStdinClosed 'IsStdinClosed must be true after CloseStdin()'
+        $slot.CloseStdin() # Idempotent second call must not throw
+        Assert-False ($slot.SendLine('after-close')) 'SendLine must return false after CloseStdin()'
+
+        $collected = New-Object System.Collections.Generic.List[string]
+        $deadline = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $deadline) {
+            foreach ($line in $slot.Drain()) { $collected.Add($line) }
+            if (-not $slot.IsRunning -and ($collected -contains 'EXIT:0')) { break }
+            Start-Sleep -Milliseconds 30
+        }
+        foreach ($line in $slot.Drain()) { $collected.Add($line) }
+
+        Assert-False $slot.IsRunning 'Child should exit cleanly once stdin receives EOF'
+        Assert-True ($collected -contains 'OUT:drive-auth-continue') "Expected echoed stdin line in output: $($collected -join ', ')"
+        Assert-True ($collected -contains 'EXIT:0') "Expected EXIT:0 after EOF, got: $($collected -join ', ')"
+
+        # Start with keepStdinOpen = false closes stdin immediately
+        $startedNoStdin = $slot.Start('cmd.exe', '/c echo quick-ok', $RepoRoot, $false)
+        Assert-True $startedNoStdin 'Failed to start second test child process'
+        Assert-True $slot.IsStdinClosed 'keepStdinOpen=$false must close stdin immediately'
+        $deadline2 = (Get-Date).AddSeconds(5)
+        while ($slot.IsRunning -and (Get-Date) -lt $deadline2) {
+            Start-Sleep -Milliseconds 25
+        }
+        Assert-False $slot.IsRunning 'Second child should exit cleanly'
+    } finally {
+        $slot.StopTree()
+    }
+}
+
+Invoke-TestCase -Name 'StrataLauncher.ps1 pauses 20s auto-poll on startup, closes stdin after Drive/Start, and ticks elapsed clock' -Body {
+    $src = [System.IO.File]::ReadAllText($LauncherPath)
+
+    # 1. 20s TelemetryTimer skips Trigger-StatusRefresh during starting and stopping while keeping burn display live
+    $timerMatch = [System.Text.RegularExpressions.Regex]::Match(
+        $src,
+        '(?s)\$script:TelemetryTimer\.Add_Tick\(\{(.*?)\n\}\)'
+    )
+    Assert-True $timerMatch.Success 'TelemetryTimer.Add_Tick block not found'
+    $timerBody = $timerMatch.Groups[1].Value
+    Assert-Contains $timerBody 'Update-SessionBurnDisplay' 'TelemetryTimer must still update session elapsed/burn display'
+    Assert-Match $timerBody "ActiveMode\s+-notin\s+@\('starting',\s*'stopping'\)" 'TelemetryTimer must skip auto-refresh while starting or stopping'
+    Assert-Contains $timerBody 'Trigger-StatusRefresh' 'TelemetryTimer must still trigger refresh when idle/tunnel'
+
+    # Manual Refresh button must still work anytime
+    $refreshMatch = [System.Text.RegularExpressions.Regex]::Match(
+        $src,
+        '(?s)\$BtnRefresh\.Add_Click\(\{(.*?)\n\}\)'
+    )
+    Assert-True $refreshMatch.Success 'BtnRefresh.Add_Click block not found'
+    Assert-Contains $refreshMatch.Groups[1].Value 'Trigger-StatusRefresh' 'Manual Refresh must still call Trigger-StatusRefresh'
+
+    # 2. CloseStdin() wired on DriveAuthDone, Starting, and TunnelReady
+    foreach ($evtName in @('DriveAuthDone', 'TunnelReady', 'Starting')) {
+        $evtMatch = [System.Text.RegularExpressions.Regex]::Match(
+            $src,
+            "(?s)'$evtName'\s*\{(.*?)\n                \}"
+        )
+        Assert-True $evtMatch.Success "Event handler '$evtName' not found in PollTimer"
+        $evtBody = $evtMatch.Groups[1].Value
+        Assert-Contains $evtBody '$script:SessionSlot.CloseStdin()' "Event handler '$evtName' must call CloseStdin()"
+        if ($evtName -eq 'Starting') {
+            Assert-Contains $evtBody '$script:SessionStartedAt = Get-Date' 'Starting handler must initialize SessionStartedAt for elapsed timer'
+            Assert-Contains $evtBody 'Update-SessionBurnDisplay' 'Starting handler must update burn/elapsed display immediately'
+        }
+        if ($evtName -eq 'TunnelReady') {
+            Assert-Contains $evtBody 'Trigger-StatusRefresh' 'TunnelReady handler must trigger status refresh once ready'
+        }
+    }
+
+    # 3. Apply-StatusOutput must not clear SessionStartedAt while starting
+    Assert-Match $src "elseif\s*\(\`$st\.runtime_known\s+-and\s+\`$script:ActiveMode\s+-ne\s+'starting'\)" 'Apply-StatusOutput must preserve SessionStartedAt during startup'
+}
+
+# ------------------------------------------------------------------------------
+# 13. WPF Launcher -SmokeTest
 # ------------------------------------------------------------------------------
 Invoke-TestCase -Name 'ui\StrataLauncher.ps1 -SmokeTest exits 0 and emits SMOKE_TEST_OK' -Body {
     $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
